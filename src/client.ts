@@ -26,6 +26,7 @@ import {
   ListPointsResultSchema,
   ListReindexJobsResponse,
   ListReindexJobsResponseSchema,
+  PatchCollectionRequest,
   Point,
   PointDetail,
   PointDetailSchema,
@@ -37,6 +38,12 @@ import {
   SearchQuery,
   StartReindexResponse,
   StartReindexResponseSchema,
+  SubgraphResponse,
+  SubgraphResponseSchema,
+  GetRestorePointsResponse,
+  GetRestorePointsResponseSchema,
+  RestoreResponse,
+  RestoreResponseSchema,
   TierDistribution,
   TierDistributionSchema,
   UpsertResult,
@@ -135,7 +142,7 @@ export class VectorDBClient {
    * Make an HTTP request with automatic retry and exponential backoff.
    */
   private async request<T>(
-    method: "GET" | "POST" | "DELETE",
+    method: "GET" | "POST" | "DELETE" | "PATCH" | "PUT",
     path: string,
     data?: unknown,
     config?: AxiosRequestConfig,
@@ -233,6 +240,9 @@ export class VectorDBClient {
     if (config.tiered_storage !== undefined) {
       body.tiered_storage = config.tiered_storage;
     }
+    if (config.retention_days !== undefined) {
+      body.retention_days = config.retention_days;
+    }
     const response = await this.request<Collection>(
       "POST",
       "/api/v1/collections",
@@ -240,6 +250,22 @@ export class VectorDBClient {
     );
 
     return CollectionSchema.parse(response);
+  }
+
+  /**
+   * Update mutable settings on an existing collection.
+   *
+   * Currently supports updating `retention_days`.
+   * Pass `retention_days: null` to disable automatic data retention.
+   *
+   * @param name - Collection name
+   * @param patch - Fields to update
+   */
+  async patchCollection(
+    name: string,
+    patch: PatchCollectionRequest,
+  ): Promise<void> {
+    await this.request("PATCH", `/api/v1/collections/${name}`, patch);
   }
 
   /**
@@ -394,6 +420,7 @@ export class VectorDBClient {
       ...(query.vector_field !== undefined && {
         vector_field: query.vector_field,
       }),
+      ...(query.rerank === true && { rerank: true }),
     };
 
     const response = await this.request<SearchPointsResponse>(
@@ -440,21 +467,42 @@ export class VectorDBClient {
    * Create a new API key. The raw key is returned only once; store it securely.
    *
    * @param name - Display name for the key
+   * @param allowedNamespaces - Optional namespaces this key is restricted to.
+   *   When provided, the key can only access points in those namespaces.
+   *   Omit or pass `undefined` for unrestricted access.
    * @returns Created key info including the raw `key` (only time it is returned)
    */
-  async createKey(name: string): Promise<CreateKeyResponse> {
+  async createKey(
+    name: string,
+    allowedNamespaces?: string[],
+  ): Promise<CreateKeyResponse> {
     const trimmed = name.trim();
     if (!trimmed) {
       throw new InvalidPayloadError("name is required");
     }
+    const body: Record<string, unknown> = { name: trimmed };
+    if (allowedNamespaces !== undefined) {
+      body.allowed_namespaces = allowedNamespaces;
+    }
     const response = await this.request<CreateKeyResponse>(
       "POST",
       "/api/v1/keys",
-      {
-        name: trimmed,
-      },
+      body,
     );
     return CreateKeyResponseSchema.parse(response);
+  }
+
+  /**
+   * Update the namespace restrictions on an existing API key.
+   *
+   * @param id - Numeric id of the key (from listKeys or createKey)
+   * @param allowedNamespaces - New list of allowed namespaces, or `null` to
+   *   remove all restrictions (grant unrestricted access).
+   */
+  async updateKey(id: number, allowedNamespaces: string[] | null): Promise<void> {
+    await this.request("PUT", `/api/v1/keys/${id}`, {
+      allowed_namespaces: allowedNamespaces,
+    });
   }
 
   /**
@@ -677,6 +725,97 @@ export class VectorDBClient {
     const validated = ListReindexJobsResponseSchema.parse(response);
     return validated.jobs;
   }
+
+  // ─── Graph ──────────────────────────────────────────────────────────────
+
+  /**
+   * Create a non-directed relation (graph edge) between two points.
+   *
+   * Both points must exist in the collection. The edge is persisted in the WAL
+   * and reflected in the `relations` field of each point.
+   *
+   * @param collection - Collection name
+   * @param fromId - ID of the source point
+   * @param toId - ID of the target point
+   * @throws {CollectionNotFoundError} If collection doesn't exist
+   */
+  async linkPoints(
+    collection: string,
+    fromId: string,
+    toId: string,
+  ): Promise<void> {
+    await this.request(
+      "POST",
+      `/api/v1/collections/${collection}/points/link`,
+      { from: fromId, to: toId },
+    );
+  }
+
+  /**
+   * Retrieve a BFS subgraph rooted at a given point.
+   *
+   * @param collection - Collection name
+   * @param centerId - ID of the center (root) point for BFS traversal
+   * @param options - Optional traversal options (depth, seed, limit)
+   * @returns Subgraph with `nodes` and `edges` arrays
+   * @throws {CollectionNotFoundError} If collection doesn't exist
+   */
+  async getSubgraph(
+    collection: string,
+    centerId: string,
+    options?: { depth?: number; seed?: number; limit?: number },
+  ): Promise<SubgraphResponse> {
+    const params = new URLSearchParams({ center_id: centerId });
+    if (options?.depth !== undefined) params.set("depth", String(options.depth));
+    if (options?.seed !== undefined) params.set("seed", String(options.seed));
+    if (options?.limit !== undefined) params.set("limit", String(options.limit));
+
+    const response = await this.request<SubgraphResponse>(
+      "GET",
+      `/api/v1/collections/${collection}/graph/subgraph?${params.toString()}`,
+    );
+    return SubgraphResponseSchema.parse(response);
+  }
+
+  // ─── Point-in-Time Recovery (PITR) ──────────────────────────────────────
+
+  /**
+   * List available restore points (snapshot + WAL timestamps) per collection.
+   *
+   * @returns Object with a `collections` array of restore points
+   */
+  async getRestorePoints(): Promise<GetRestorePointsResponse> {
+    const response = await this.request<GetRestorePointsResponse>(
+      "GET",
+      "/api/v1/admin/restore/points",
+    );
+    return GetRestorePointsResponseSchema.parse(response);
+  }
+
+  /**
+   * Restore one or all collections to their state at a given Unix timestamp.
+   *
+   * The server loads the latest snapshot before `timestamp` and replays the
+   * WAL up to that point. **This restarts the in-memory state of the affected
+   * collection(s).**
+   *
+   * @param timestamp - Target Unix timestamp in seconds
+   * @param collection - Collection name to restore. When omitted, all collections are restored.
+   * @returns Response with a message and list of restored collection names
+   */
+  async restoreToTimestamp(
+    timestamp: number,
+    collection?: string,
+  ): Promise<RestoreResponse> {
+    const body: Record<string, unknown> = { timestamp };
+    if (collection !== undefined) body.collection = collection;
+    const response = await this.request<RestoreResponse>(
+      "POST",
+      "/api/v1/admin/restore",
+      body,
+    );
+    return RestoreResponseSchema.parse(response);
+  }
 }
 
 /**
@@ -684,6 +823,7 @@ export class VectorDBClient {
  */
 export interface IVectorDBClient {
   createCollection(config: CollectionConfig): Promise<Collection>;
+  patchCollection(name: string, patch: PatchCollectionRequest): Promise<void>;
   listCollections(): Promise<CollectionListItem[]>;
   getCollection(name: string): Promise<CollectionDetail>;
   deleteCollection(name: string): Promise<void>;
@@ -721,9 +861,18 @@ export interface IVectorDBClient {
     },
   ): Promise<ListPointsResult>;
   listKeys(): Promise<ApiKeyInfo[]>;
-  createKey(name: string): Promise<CreateKeyResponse>;
+  createKey(name: string, allowedNamespaces?: string[]): Promise<CreateKeyResponse>;
+  updateKey(id: number, allowedNamespaces: string[] | null): Promise<void>;
   deleteKey(id: number): Promise<void>;
   startReindex(collection: string): Promise<StartReindexResponse>;
   getReindexJob(collection: string, jobId: string): Promise<ReindexJob>;
   listReindexJobs(collection: string): Promise<ReindexJob[]>;
+  linkPoints(collection: string, fromId: string, toId: string): Promise<void>;
+  getSubgraph(
+    collection: string,
+    centerId: string,
+    options?: { depth?: number; seed?: number; limit?: number },
+  ): Promise<SubgraphResponse>;
+  getRestorePoints(): Promise<GetRestorePointsResponse>;
+  restoreToTimestamp(timestamp: number, collection?: string): Promise<RestoreResponse>;
 }
