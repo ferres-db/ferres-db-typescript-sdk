@@ -22,6 +22,8 @@ export interface Point {
   ttl?: number;
   /** Named additional vectors (e.g. title_vector, content_vector). Each must match collection dimension. */
   vectors?: Record<string, number[]>;
+  /** Graph relations — IDs of related points (non-directed graph edges). */
+  relations?: string[];
 }
 
 export const PointSchema = z.object({
@@ -31,6 +33,7 @@ export const PointSchema = z.object({
   namespace: z.string().optional(),
   ttl: z.number().int().positive().optional(),
   vectors: z.record(z.string(), z.array(z.number())).optional(),
+  relations: z.array(z.string()).optional(),
 });
 
 // ─── Scalar Quantization (SQ8) ───────────────────────────────────────────
@@ -47,12 +50,41 @@ export interface ScalarQuantizationConfig {
   always_ram?: boolean;
   /** Percentile used for min/max calibration, 0-100 (default: 99.5). */
   quantile?: number;
+  /**
+   * Enable QJL (Quantized Johnson-Lindenstrauss) residual correction.
+   * Reduces quantization bias and improves recall@10. Default: false.
+   */
+  enable_qjl?: boolean;
+  /** Number of JL projection dimensions (32–128, default: 64). */
+  qjl_m?: number;
+  /** Seed for the deterministic JL projection matrix (default: 42). */
+  qjl_seed?: number;
 }
 
 export const ScalarQuantizationConfigSchema = z.object({
   dtype: ScalarTypeSchema,
   always_ram: z.boolean().optional(),
   quantile: z.number().min(0).max(100).optional(),
+  enable_qjl: z.boolean().optional(),
+  qjl_m: z.number().int().min(32).max(128).optional(),
+  qjl_seed: z.number().int().optional(),
+});
+
+// ─── Polar Quantization ───────────────────────────────────────────────────
+
+/**
+ * Configuration for PolarQuant quantization.
+ *
+ * Converts Cartesian vectors to recursive polar coordinates (radius + angles).
+ * No per-block calibration is required — angle boundaries are fixed in [0, 2π].
+ */
+export interface PolarQuantizationConfig {
+  /** Bits per quantized angle (default: 8 = 256 levels). */
+  bits_per_angle?: number;
+}
+
+export const PolarQuantizationConfigSchema = z.object({
+  bits_per_angle: z.number().int().min(1).max(16).optional(),
 });
 
 /**
@@ -60,13 +92,18 @@ export const ScalarQuantizationConfigSchema = z.object({
  *
  * Matches the server's tagged-enum format:
  * - `"None"` — no quantization (default)
- * - `{ Scalar: { dtype: "Int8", ... } }` — SQ8 compression
+ * - `{ Scalar: { dtype: "Int8", ... } }` — SQ8 compression (with optional QJL)
+ * - `{ Polar: { bits_per_angle: 8 } }` — PolarQuant
  */
-export type QuantizationConfig = "None" | { Scalar: ScalarQuantizationConfig };
+export type QuantizationConfig =
+  | "None"
+  | { Scalar: ScalarQuantizationConfig }
+  | { Polar: PolarQuantizationConfig };
 
 export const QuantizationConfigSchema = z.union([
   z.literal("None"),
   z.object({ Scalar: ScalarQuantizationConfigSchema }),
+  z.object({ Polar: PolarQuantizationConfigSchema }),
 ]);
 
 // ─── Tiered Storage ─────────────────────────────────────────────────────────
@@ -132,10 +169,15 @@ export interface CollectionConfig {
   enable_bm25?: boolean;
   /** Metadata key used as text for BM25 (default: "text"). */
   bm25_text_field?: string;
-  /** Vector quantization config. Use `{ Scalar: { dtype: "Int8" } }` for SQ8. */
+  /** Vector quantization config. Use `{ Scalar: { dtype: "Int8" } }` for SQ8 or `{ Polar: {} }` for PolarQuant. */
   quantization?: QuantizationConfig;
   /** Tiered storage config. When enabled, points move automatically between Hot/Warm/Cold tiers. */
   tiered_storage?: TieredStorageConfig;
+  /**
+   * Automatically purge WAL entries older than this many days.
+   * `null` means keep data indefinitely (default).
+   */
+  retention_days?: number | null;
 }
 
 export const CollectionConfigSchema = z.object({
@@ -148,6 +190,7 @@ export const CollectionConfigSchema = z.object({
   bm25_text_field: z.string().min(1).optional(),
   quantization: QuantizationConfigSchema.optional(),
   tiered_storage: TieredStorageConfigSchema.optional(),
+  retention_days: z.number().int().positive().nullable().optional(),
 });
 
 // ─── Collection ────────────────────────────────────────────────────────────
@@ -174,6 +217,7 @@ export interface CollectionListItem {
   num_points: number;
   created_at: number;
   distance: DistanceMetric;
+  retention_days?: number | null;
 }
 
 export const CollectionListItemSchema = z.object({
@@ -182,6 +226,7 @@ export const CollectionListItemSchema = z.object({
   num_points: z.number().int(),
   created_at: z.number(),
   distance: DistanceMetricSchema,
+  retention_days: z.number().int().positive().nullable().optional(),
 });
 
 // ─── Upsert Result ──────────────────────────────────────────────────────────
@@ -218,6 +263,11 @@ export interface SearchQuery {
   namespace?: string;
   /** Named vector field to search against (e.g. "title_vector", "content_vector"). Omit or "default" for main vector. */
   vector_field?: string;
+  /**
+   * When true, re-score top candidates with the integrated Cross-Encoder ONNX model.
+   * Requires the server to be built with the `rerank` feature. Response includes `rerank_ms`.
+   */
+  rerank?: boolean;
 }
 
 export const SearchQuerySchema = z.object({
@@ -227,6 +277,7 @@ export const SearchQuerySchema = z.object({
   budget_ms: z.number().int().positive().optional(),
   namespace: z.string().optional(),
   vector_field: z.string().optional(),
+  rerank: z.boolean().optional(),
 });
 
 // ─── Search Result ──────────────────────────────────────────────────────────
@@ -260,12 +311,15 @@ export interface SearchPointsResponse {
   results: SearchResult[];
   took_ms: number;
   query_id?: string;
+  /** Time spent in the Cross-Encoder re-ranking stage (ms). Present only when `rerank: true`. */
+  rerank_ms?: number;
 }
 
 export const SearchPointsResponseSchema = z.object({
   results: z.array(SearchResultSchema),
   took_ms: z.number().int(),
   query_id: z.string().optional(),
+  rerank_ms: z.number().int().optional(),
 });
 
 // ─── API Keys ───────────────────────────────────────────────────────────────
@@ -275,6 +329,8 @@ export interface ApiKeyInfo {
   name: string;
   key_prefix: string;
   created_at: number;
+  /** Namespaces this key is restricted to. `undefined` means unrestricted. */
+  allowed_namespaces?: string[];
 }
 
 export const ApiKeyInfoSchema = z.object({
@@ -282,6 +338,7 @@ export const ApiKeyInfoSchema = z.object({
   name: z.string(),
   key_prefix: z.string(),
   created_at: z.number().int(),
+  allowed_namespaces: z.array(z.string()).optional(),
 });
 
 export interface CreateKeyResponse {
@@ -290,6 +347,7 @@ export interface CreateKeyResponse {
   key: string;
   key_prefix: string;
   created_at: number;
+  allowed_namespaces?: string[];
 }
 
 export const CreateKeyResponseSchema = z.object({
@@ -298,6 +356,7 @@ export const CreateKeyResponseSchema = z.object({
   key: z.string(),
   key_prefix: z.string(),
   created_at: z.number().int(),
+  allowed_namespaces: z.array(z.string()).optional(),
 });
 
 // ─── Query Cost Estimation ───────────────────────────────────────────────
@@ -488,6 +547,7 @@ export interface CollectionDetail {
   last_updated: number;
   distance: DistanceMetric;
   stats: CollectionStats;
+  retention_days?: number | null;
 }
 
 export const CollectionDetailSchema = z.object({
@@ -497,6 +557,7 @@ export const CollectionDetailSchema = z.object({
   last_updated: z.number(),
   distance: DistanceMetricSchema,
   stats: CollectionStatsSchema,
+  retention_days: z.number().int().positive().nullable().optional(),
 });
 
 // ─── Point Detail (GET /collections/{name}/points/{id}) ─────────────────────
@@ -510,6 +571,8 @@ export interface PointDetail {
   namespace?: string;
   /** Named vectors (e.g. title_vector, content_vector) when present. */
   vectors?: Record<string, number[]>;
+  /** Graph relations — IDs of related points (non-directed graph edges). */
+  relations?: string[];
 }
 
 export const PointDetailSchema = z.object({
@@ -519,6 +582,7 @@ export const PointDetailSchema = z.object({
   created_at: z.number(),
   namespace: z.string().optional(),
   vectors: z.record(z.string(), z.array(z.number())).optional(),
+  relations: z.array(z.string()).optional(),
 });
 
 // ─── List Points (GET /collections/{name}/points) ───────────────────────────
@@ -689,6 +753,100 @@ export const WsErrorMessageSchema = z.object({
   type: z.literal("error"),
   message: z.string(),
   code: z.number().int(),
+});
+
+// ─── Patch Collection ────────────────────────────────────────────────────────
+
+export interface PatchCollectionRequest {
+  /** Updated retention period in days, or `null` to disable. */
+  retention_days?: number | null;
+}
+
+export const PatchCollectionRequestSchema = z.object({
+  retention_days: z.number().int().positive().nullable().optional(),
+});
+
+// ─── Graph ───────────────────────────────────────────────────────────────────
+
+export interface GraphNode {
+  id: string;
+  metadata?: Record<string, unknown>;
+  vector?: number[];
+}
+
+export const GraphNodeSchema = z.object({
+  id: z.string(),
+  metadata: z.record(z.unknown()).optional(),
+  vector: z.array(z.number()).optional(),
+});
+
+export interface GraphEdge {
+  from: string;
+  to: string;
+}
+
+export const GraphEdgeSchema = z.object({
+  from: z.string(),
+  to: z.string(),
+});
+
+/** BFS subgraph returned by `GET /api/v1/collections/{name}/graph/subgraph`. */
+export interface SubgraphResponse {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+export const SubgraphResponseSchema = z.object({
+  nodes: z.array(GraphNodeSchema),
+  edges: z.array(GraphEdgeSchema),
+});
+
+// ─── Point-in-Time Recovery (PITR) ──────────────────────────────────────────
+
+/** Available restore point for a single collection. */
+export interface RestorePoint {
+  collection: string;
+  snapshot_timestamp?: number;
+  wal_min_timestamp?: number;
+  wal_max_timestamp?: number;
+}
+
+export const RestorePointSchema = z.object({
+  collection: z.string(),
+  snapshot_timestamp: z.number().int().optional(),
+  wal_min_timestamp: z.number().int().optional(),
+  wal_max_timestamp: z.number().int().optional(),
+});
+
+/** Response from `GET /api/v1/admin/restore/points`. */
+export interface GetRestorePointsResponse {
+  collections: RestorePoint[];
+}
+
+export const GetRestorePointsResponseSchema = z.object({
+  collections: z.array(RestorePointSchema),
+});
+
+export interface RestoreRequest {
+  /** Target Unix timestamp in seconds. */
+  timestamp: number;
+  /** Collection to restore. When absent, all collections are restored. */
+  collection?: string;
+}
+
+export const RestoreRequestSchema = z.object({
+  timestamp: z.number().int(),
+  collection: z.string().optional(),
+});
+
+export interface RestoreResponse {
+  message: string;
+  collections_restored: string[];
+}
+
+export const RestoreResponseSchema = z.object({
+  message: z.string(),
+  collections_restored: z.array(z.string()),
 });
 
 // ─── Realtime Client Options ────────────────────────────────────────────────
